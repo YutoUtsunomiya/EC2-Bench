@@ -190,21 +190,114 @@ def patch_openclaw_config(task_id: str, tools_also_allow: list[str] | None=None,
         applied.append(f'model_compat={model_compat}')
     logger.info('[%s] OpenClaw config patched: %s', task_id, ', '.join(applied))
 
-def install_openclaw_plugin(task_id: str, container_plugin_path: str, timeout: int=300, retries: int=3) -> None:
+
+# Fix OpenClaw Ownership
+def _fix_plugin_ownership(
+    task_id: str,
+    plugin_path: str
+) -> None:
+    """Ensure trusted plugin files are owned by root."""
+
+    result = subprocess.run(
+        [
+            'docker', 'exec', '--user', '0',
+            task_id,
+            'chown', '-R', 'root:root',
+            plugin_path
+        ],
+        capture_output=True,
+        text=True,
+        timeout=60
+    )
+
+    if result.returncode != 0:
+        raise RuntimeError(
+            f'Plugin ownership fix failed ({plugin_path}):\n'
+            f'{result.stderr}'
+        )
+
+    logger.info(
+        '[%s] Plugin ownership fixed: %s',
+        task_id,
+        plugin_path
+    )
+
+
+def install_openclaw_plugin(
+    task_id: str,
+    container_plugin_path: str,
+    timeout: int = 300,
+    retries: int = 3
+) -> None:
     """Install an OpenClaw plugin from a directory already inside the container."""
-    subprocess.run(['docker', 'exec', task_id, 'chmod', '-R', '755', container_plugin_path], capture_output=True, text=True, timeout=60)
+
+    # Fix ownership of the plugin source before installation.
+    _fix_plugin_ownership(task_id, container_plugin_path)
+
+    subprocess.run(
+        [
+            'docker', 'exec', task_id,
+            'chmod', '-R', '755',
+            container_plugin_path
+        ],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=True
+    )
+
     last_err = None
+
     for attempt in range(1, retries + 1):
         try:
-            install_r = subprocess.run(['docker', 'exec', task_id, 'openclaw', 'plugins', 'install', container_plugin_path], capture_output=True, text=True, timeout=timeout)
+            install_r = subprocess.run(
+                [
+                    'docker', 'exec', task_id,
+                    'openclaw', 'plugins', 'install',
+                    container_plugin_path
+                ],
+                capture_output=True,
+                text=True,
+                timeout=timeout
+            )
+
             if install_r.returncode == 0:
-                logger.info('[%s] OpenClaw plugin installed: %s', task_id, container_plugin_path)
+
+                # Fix ownership of installed extensions.
+                _fix_plugin_ownership(
+                    task_id,
+                    '/root/.openclaw/extensions'
+                )
+
+                logger.info(
+                    '[%s] OpenClaw plugin installed: %s',
+                    task_id,
+                    container_plugin_path
+                )
                 return
-            last_err = f'Plugin install failed ({container_plugin_path}):\nstderr: {install_r.stderr}\nstdout: {install_r.stdout}'
+
+            last_err = (
+                f'Plugin install failed ({container_plugin_path}):\n'
+                f'stderr: {install_r.stderr}\n'
+                f'stdout: {install_r.stdout}'
+            )
+
         except subprocess.TimeoutExpired:
-            last_err = f'Plugin install timed out after {timeout}s ({container_plugin_path})'
-        logger.warning('[%s] Plugin install attempt %d/%d failed: %s', task_id, attempt, retries, last_err)
+            last_err = (
+                f'Plugin install timed out after {timeout}s '
+                f'({container_plugin_path})'
+            )
+
+        logger.warning(
+            '[%s] Plugin install attempt %d/%d failed: %s',
+            task_id,
+            attempt,
+            retries,
+            last_err
+        )
+
     raise RuntimeError(last_err)
+
 SERPER_PLUGIN_DIR = Path(__file__).resolve().parent.parent / 'skills' / 'serper-search'
 
 def _patch_openclaw_streaming_usage(task_id: str) -> None:
